@@ -51,8 +51,12 @@ class DatadogUploader:
       self._span_messages:List[Dict]=[]
       self.api_key = _snowflake.get_generic_secret_string('api_key')
       retry_strategy = Retry(
-        total=4,  # maximum number of retries
+        total=20,  # maximum number of retries
         status_forcelist=[403, 429, 500, 502, 503, 504],  # the HTTP status codes to retry on
+        backoff_factor=1,  # exponential backoff factor
+        backoff_max=60,  # maximum backoff time in seconds,
+        connect=5,
+        read=5,
       )
       adapter = HTTPAdapter(max_retries=retry_strategy)
       # create a new session object
@@ -79,7 +83,7 @@ class DatadogUploader:
 
       if len(self._span_messages) >= 100:
         yield from self.do_span_messages_upload()
-      if len(self._log_messages) >= 100:
+      if len(self._log_messages) >= 50:
         yield from self.do_log_messages_upload()
       if len(self._metrics_events) >= 100:
         yield from self.do_metrics_upload()
