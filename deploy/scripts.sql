@@ -23,7 +23,7 @@ put file://./datadog_handlers.zip @INFRA_MANAGEMENT.DATADOG.HANDLER auto_compres
 create or replace function INFRA_MANAGEMENT.DATADOG.UPLOAD_TO_DATADOG(RECORD_TYPE VARCHAR,PAYLOAD OBJECT)
     returns table (status varchar)
     language python
-    runtime_version=3.10
+    runtime_version=3.12
     external_access_integrations = (DATADOG_LOGGING)
     secrets = ('api_key' = INFRA_MANAGEMENT.DATADOG.DATADOG_API_KEY )
     imports = ('@INFRA_MANAGEMENT.DATADOG.HANDLER/datadog_handlers.zip')

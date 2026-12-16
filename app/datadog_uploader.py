@@ -8,6 +8,25 @@ from datadog_proto.tracer_payload_pb2 import TracerPayload, TraceChunk
 from datadog_proto.span_pb2 import Span
 from urllib3.util import Retry
 
+# Datadog logs intake limits: https://docs.datadoghq.com/api/latest/logs/#send-logs
+# - max 5MB uncompressed payload per request
+# - max 1MB per individual log entry
+# - max 1000 entries per request
+MAX_LOG_VALUE_BYTES = 100 * 1024
+MAX_LOG_PAYLOAD_BYTES = 4 * 1024 * 1024  # stay comfortably under the 5MB limit
+MAX_LOGS_PER_REQUEST = 1000
+TRUNCATION_SUFFIX = '...[truncated]'
+
+def truncate_utf8(value, max_bytes:int=MAX_LOG_VALUE_BYTES):
+    """Truncates a string so that its UTF-8 encoding is at most max_bytes (including the suffix)."""
+    if not isinstance(value, str):
+      return value
+    encoded = value.encode('utf-8')
+    if len(encoded) <= max_bytes:
+      return value
+    suffix = TRUNCATION_SUFFIX.encode('utf-8')
+    return encoded[:max_bytes - len(suffix)].decode('utf-8', errors='ignore') + TRUNCATION_SUFFIX
+
 
 def translate_trace_id(trace_id):
     if trace_id is None:
@@ -50,6 +69,9 @@ class DatadogUploader:
       if record_type in ['SPAN','SPAN_EVENT']:
         self._span_messages.append(payload)
       elif record_type == 'LOG':
+        # oversized log values cause the whole batch to be rejected by Datadog (413), so truncate them on read
+        if 'VALUE' in payload:
+          payload['VALUE'] = truncate_utf8(payload['VALUE'])
         self._log_messages.append(payload)
       elif record_type == 'METRIC':
         self._metrics_events.append(payload)
@@ -98,16 +120,33 @@ class DatadogUploader:
           
           if 'RECORD_ATTRIBUTES' in log_message:
             if 'exception.message' in log_message['RECORD_ATTRIBUTES']:
-              log_message['error.stack'] = log_message['RECORD_ATTRIBUTES']['exception.message']
-        response = self._session.post(
-          "https://http-intake.logs.us3.datadoghq.com/api/v2/logs",
-          json=self._log_messages,
-          headers={
-            "DD-API-KEY":self.api_key
-          })
-        response.raise_for_status()    
+              log_message['error.stack'] = truncate_utf8(log_message['RECORD_ATTRIBUTES']['exception.message'])
+
+        # split into batches that stay under Datadog's payload size limit
+        batch:List[Dict] = []
+        batch_bytes = 2  # the enclosing []
+        for log_message in self._log_messages:
+          message_bytes = len(json.dumps(log_message, default=str).encode('utf-8')) + 1  # +1 for the separating comma
+          if batch and (batch_bytes + message_bytes > MAX_LOG_PAYLOAD_BYTES or len(batch) >= MAX_LOGS_PER_REQUEST):
+            yield from self._post_logs(batch)
+            batch = []
+            batch_bytes = 2
+          batch.append(log_message)
+          batch_bytes += message_bytes
+        if batch:
+          yield from self._post_logs(batch)
         self._log_messages=[]
-        yield (response.text,)
+
+    def _post_logs(self, batch:List[Dict]):
+      response = self._session.post(
+        "https://http-intake.logs.us3.datadoghq.com/api/v2/logs",
+        data=json.dumps(batch, default=str),
+        headers={
+          "DD-API-KEY":self.api_key,
+          "Content-Type":"application/json"
+        })
+      response.raise_for_status()
+      yield (response.text,)
     
     def do_metrics_upload(self):
       if len(self._metrics_events) > 0:
